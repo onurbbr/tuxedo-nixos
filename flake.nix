@@ -21,12 +21,6 @@
 
       pkgs = import nixpkgs {
         inherit system;
-
-        config = {
-          permittedInsecurePackages = [
-            "electron-42.11.18"
-          ];
-        };
       };
     in
     {

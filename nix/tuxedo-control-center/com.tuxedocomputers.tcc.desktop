@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=TUXEDO Control Center
+Comment=An application helping you to tune your TUXEDO
+Exec=@out@/bin/tuxedo-control-center %U
+TryExec=@out@/bin/tuxedo-control-center
+Terminal=false
+Type=Application
+Icon=tuxedo-control-center
+StartupWMClass=com.tuxedocomputers.tcc
+Keywords=TCC
+X-KDE-Shortcuts=Meta+Alt+F6
+Categories=System;X-TUXEDO;

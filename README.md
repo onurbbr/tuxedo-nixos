@@ -8,6 +8,9 @@ This repository provides a Nix derivation for the Tuxedo Control
 Center until it is packaged in
 [Nixpkgs](https://github.com/NixOS/nixpkgs) (see
 [NixOS/nixpkgs#132206](https://github.com/NixOS/nixpkgs/issues/132206)).
+The derivation repackages the official prebuilt RPM from TUXEDO and
+adapts it to NixOS, so the shipped app and service versions match what
+TUXEDO distributes.
 
 [Tuxedo](https://www.tuxedocomputers.com/) is a German laptop
 manufacturer that provides Linux-friendly laptops. Their system

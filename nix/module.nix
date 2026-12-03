@@ -68,16 +68,23 @@ in {
 
     environment.systemPackages = [ cfg.package ];
     services.dbus.packages = [ cfg.package ];
+    services.udev.packages = [ cfg.package ];
 
-    # See https://github.com/tuxedocomputers/tuxedo-control-center/issues/148
-    nixpkgs.config.permittedInsecurePackages = [
-      # "electron-13.6.9"
-      # "nodejs-14.21.3"
-      # "openssl-1.1.1t"
-      # "openssl-1.1.1u"
-      # "openssl-1.1.1v"
-      # "openssl-1.1.1w"
+    # The GUI needs pkexec for the actions that write TCC's state through
+    # tccd (and for a few optional system actions).
+    security.polkit.enable = mkDefault true;
+
+    # TCC keeps its settings and logs outside of /etc, because /etc is
+    # read-only on NixOS.
+    systemd.tmpfiles.rules = [
+      "d /var/lib/tcc 0755 root root -"
+      "d /var/log/tccd 0755 root root -"
     ];
+
+    # The RPM ships a tray autostart entry. Install it system-wide so that
+    # the tray instance starts with the user's desktop session.
+    environment.etc."xdg/autostart/tuxedo-control-center-tray.desktop".source =
+      "${cfg.package}/etc/xdg/autostart/tuxedo-control-center-tray.desktop";
 
     systemd.services.tccd = {
       path = [ cfg.package ];
@@ -85,11 +92,14 @@ in {
       description = "Tuxedo Control Center Service";
 
       wantedBy = [ "multi-user.target" ];
+      after = [ "dbus.service" ];
 
       serviceConfig = {
         Type = "simple";
         ExecStart = "${cfg.package}/bin/tccd --start";
         ExecStop = "${cfg.package}/bin/tccd --stop";
+        Restart = "always";
+        RestartSec = 3;
       };
     };
 
@@ -100,14 +110,17 @@ in {
 
       wantedBy = [ "sleep.target" ];
 
-      unitConfig = { StopWhenUnneeded = "yes"; };
+      unitConfig = {
+        StopWhenUnneeded = "yes";
+        Before = [ "sleep.target" ];
+      };
 
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = "yes";
 
-        ExecStart = "systemctl stop tccd";
-        ExecStop = "systemctl start tccd";
+        ExecStart = "${config.systemd.package}/bin/systemctl stop tccd";
+        ExecStop = "${config.systemd.package}/bin/systemctl start tccd";
       };
     };
   };

@@ -2,14 +2,16 @@
   pkgs,
   lib,
   stdenv,
-  copyDesktopItems,
+  fetchurl,
+  rpm,
+  cpio,
+  asar,
+  nodejs_24,
+  electron_45,
   python3,
   udev,
   makeWrapper,
-  nodejs_24,
-  electron_42,
-  buildNpmPackage,
-  fetchFromGitHub,
+  autoPatchelfHook,
   nvidiaPackage ? null,
 }:
 
@@ -17,274 +19,208 @@ let
   ## Update Instructions
   #
   # see ./README.md
-  version = "3.0.10";
+  version = "3.1.4";
 
   nodejs = nodejs_24;
-  electron = electron_42;
 
   runtime-dep-path = lib.makeBinPath (
     (import ../runtime-dep-pkgs.nix) { inherit pkgs lib nvidiaPackage; }
   );
 
+  # Upstream's compiled single-instance guard treats a missing SingletonLock
+  # (or one whose PID is dead) as "another instance is running" and exits.
+  # Electron's own requestSingleInstanceLock (applicationLock) already tells
+  # us whether we are the only instance, so only exit when the PID from the
+  # lock file is actually alive.
+  singletonOld = lib.removePrefix "SENTINEL\n" ''
+    SENTINEL
+            if (singletonLock) {
+                const singletonLockId = Number.parseInt(singletonLock.match(/(?<=-)(?!.*-).*/)[0], 10);
+                if (singletonLockId !== process.pid) {
+                    console.log(`initMain: SingletonLock check failed ("''${singletonLockId}" !== "''${process.pid}")`);
+                    electron_1.app.exit(0);
+                }
+            }
+            else {
+                console.log('initMain: SingletonLock check failed');
+                electron_1.app.exit(0);
+            }
+  '';
+
+  singletonNew = lib.removePrefix "SENTINEL\n" ''
+    SENTINEL
+            if (singletonLock) {
+                const singletonLockId = Number.parseInt(singletonLock.match(/(?<=-)(?!.*-).*/)[0], 10);
+                if (singletonLockId !== process.pid) {
+                    let otherInstanceAlive = false;
+                    try {
+                        process.kill(singletonLockId, 0);
+                        otherInstanceAlive = true;
+                    }
+                    catch (err) {
+                        otherInstanceAlive = false;
+                    }
+
+                    if (otherInstanceAlive) {
+                        console.log(`initMain: SingletonLock check failed ("''${singletonLockId}" !== "''${process.pid}")`);
+                        electron_1.app.exit(0);
+                    }
+                }
+            }
+  '';
 in
-buildNpmPackage rec {
+stdenv.mkDerivation {
   pname = "tuxedo-control-center";
   inherit version;
 
-  src = fetchFromGitHub {
-    owner = "tuxedocomputers";
-    repo = "tuxedo-control-center";
-    rev = "v${version}";
-    hash = "sha256-9jGru71QtKmGp3uQu/9W/IgzVjKruscxdGNBoXTYN4k=";
+  # Official prebuilt RPM. We repackage it instead of building from source so
+  # that the app and service match the binaries TUXEDO actually ships.
+  src = fetchurl {
+    url = "https://rpm.tuxedocomputers.com/fedora/45/x86_64/base/tuxedo-control-center_${version}.rpm";
+    hash = "sha256-lWMbQguXvdqAuLMFwH4MBAJBJ9AEeLiljfX/AK+iXhA=";
   };
 
-  npmDepsHash = "sha256-ZunuBAsIBtbXmrH3ctcX5tygMF5h015XYomtjqRNLhM=";
-
-  # The lockfile pins three dependencies (dbus-next, node-ble, usocket) to
-  # git revisions. buildNpmPackage needs to be told it's OK to use them, and
-  # npm needs a writable cache to install them.
-  forceGitDeps = true;
-  makeCacheWritable = true;
-
-  # Skip lifecycle scripts during dependency installation:
-  #   - `electron-builder install-app-deps` would try to rebuild native
-  #     modules against electron's headers (and reach the network).
-  #   - `patch-package` only patches @electron/rebuild, which we don't use
-  #     because we drive node-gyp ourselves.
-  # We rebuild the one native module (TuxedoIOAPI) by hand in buildPhase.
-  npmFlags = [ "--ignore-scripts" ];
-
-  inherit nodejs;
-
   nativeBuildInputs = [
-    copyDesktopItems
+    rpm
+    cpio
+    asar
+    autoPatchelfHook
     makeWrapper
-    # For node-gyp
-    (python3.withPackages (p-pkgs: with p-pkgs; [ setuptools ]))
   ];
 
-  buildInputs = [ udev ];
-
-  # Electron tries to download itself if this isn't set. We provide our own
-  # electron binary when wrapping the program below.
-  ELECTRON_SKIP_BINARY_DOWNLOAD = 1;
-
-  # Angular prompts for analytics, which fails the build.
-  NG_CLI_ANALYTICS = "false";
-
-  # These are installed in the right place via copyDesktopItems.
-  desktopItems = [
-    "src/dist-data/tuxedo-control-center.desktop"
-    "src/dist-data/tuxedo-control-center-tray.desktop"
+  buildInputs = [
+    udev
+    stdenv.cc.cc.lib
   ];
 
-  # TCC by default writes its config to /etc/tcc, which is inconvenient.
-  # Change this to a more standard location. It also hardcodes binary paths.
-  postPatch = ''
-    substituteInPlace src/common/classes/TccPaths.ts \
-      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/service/tccd" "$out/bin/tccd" \
-      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/cameractrls.py" "$out/cameractrls/cameractrls.py" \
-      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/v4l2_kernel_names.json" "$out/cameractrls/v4l2_kernel_names.json" \
-      --replace-fail "/etc/tcc" "/var/lib/tcc"
-
-    # The two desktop files don't share an identical set of hardcoded paths
-    # (e.g. only the main one has the resources/dist icon path), so use
-    # --replace-quiet to tolerate a missing pattern in either file.
-    for desktopFile in ${lib.concatStringsSep " " desktopItems}; do
-      substituteInPlace $desktopFile \
-        --replace-quiet "/opt/tuxedo-control-center/tuxedo-control-center" "$out/bin/tuxedo-control-center" \
-        --replace-quiet "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center" $out
-    done
-
-    # Fix upstream's fragile single-instance guard (exitIfProcessExists).
-    #
-    # It reads the chromium SingletonLock symlink and exits whenever the
-    # embedded PID differs from the current process, and also when the lock
-    # is missing. But chromium never rewrites SingletonLock to the current
-    # PID (the embedded PID stays that of whichever instance first created
-    # it), so a stale lock from a dead process - or a not-yet-created lock -
-    # makes the app exit even though electron's own requestSingleInstanceLock
-    # (applicationLock, checked just above) already confirms we are the only
-    # instance. Upstream's autostart tray instance hides this; launching the
-    # GUI standalone hits it on every run after the first.
-    #
-    # Only exit if the lock's PID is an actually-running process; treat a
-    # missing lock or a dead PID as "no other instance".
-    substituteInPlace src/e-app/backendAPIs/initMain.ts \
-      --replace-fail \
-'        if (singletonLock) {
-            const singletonLockId: number = Number.parseInt(singletonLock.match(/(?<=-)(?!.*-).*/)[0], 10);
-
-            if (singletonLockId !== process.pid) {
-                console.log(`initMain: SingletonLock check failed ("''${singletonLockId}" !== "''${process.pid}")`);
-                app.exit(0);
-            }
-        } else {
-            console.log('"'"'initMain: SingletonLock check failed'"'"');
-            app.exit(0);
-        }' \
-'        if (singletonLock) {
-            const singletonLockId: number = Number.parseInt(singletonLock.match(/(?<=-)(?!.*-).*/)[0], 10);
-
-            if (singletonLockId !== process.pid) {
-                let otherInstanceAlive = false;
-                try {
-                    process.kill(singletonLockId, 0);
-                    otherInstanceAlive = true;
-                } catch (err: unknown) {
-                    otherInstanceAlive = false;
-                }
-
-                if (otherInstanceAlive) {
-                    console.log(`initMain: SingletonLock check failed ("''${singletonLockId}" !== "''${process.pid}")`);
-                    app.exit(0);
-                }
-            }
-        }'
-
-    substituteInPlace src/e-app/backendAPIs/utilsAPI.ts \
-      --replace-fail \
-'            const requestedInfo: string = app.getVersion();
-            resolve(requestedInfo);' \
-'            resolve("v${version}");'
-
-    substituteInPlace src/e-app/backendAPIs/initMain.ts \
-      --replace-fail \
-'    tray.state.tccGUIVersion = `v''${app.getVersion()}`;' \
-"    tray.state.tccGUIVersion = \"v${version}\";"
-
-    substituteInPlace src/dist-data/tuxedo-control-center-tray.desktop \
-        --replace-fail "[Desktop Entry]" "[Desktop Entry]
-    NoDisplay=true"
+  unpackPhase = ''
+    runHook preUnpack
+    ${rpm}/bin/rpm2cpio "$src" | ${cpio}/bin/cpio -idm --no-absolute-filenames --no-preserve-owner
+    runHook postUnpack
   '';
 
-  # We run a custom build instead of `npm run build` so we can avoid the
-  # parts that don't play nicely with nix (electron download, @yao-pkg/pkg).
-  dontNpmBuild = true;
-
-  buildPhase = ''
-    runHook preBuild
-
-    export PATH="./node_modules/.bin:$PATH"
-    export NO_UPDATE_NOTIFIER=true
-
-    # Tell npm/node-gyp where node lives so it doesn't download headers.
-    export npm_config_nodedir=${nodejs}
-
-    npm run clean
-
-    # 1. Electron main process (tsc -> dist/.../e-app)
-    npm run build-electron
-
-    # 2. Native module (TuxedoIOAPI.node). Upstream `build-native-prod` runs
-    #    `node-gyp configure --release && node-gyp rebuild --release`.
-    node-gyp configure --release
-    node-gyp rebuild --release # -> ./build/Release/TuxedoIOAPI.node
-
-    # 3. Service daemon.
-    #
-    # Upstream's `build-service-prod` does: tsc -> copy package.json ->
-    # esbuild bundle -> package a self-contained node binary with @yao-pkg/pkg.
-    #
-    # The raw tsc output cannot be run directly with node: the project compiles
-    # to ES modules (module: esnext) with extensionless relative imports, and
-    # the native binding (TuxedoIOAPI.js) mixes `export` with a CommonJS
-    # `require('./TuxedoIOAPI.node')`. esbuild resolves all of that into a
-    # single bundle, which is exactly what upstream runs through pkg.
-    #
-    # We reproduce the bundle (mirrors the `esbuild-service-prod` script) but
-    # skip pkg and run the bundle on the nix-provided node instead.
-    tsc -p ./src/service-app
-    cp ./src/package.json ./dist/tuxedo-control-center/service-app/package.json
-    cp ./build/Release/TuxedoIOAPI.node ./dist/tuxedo-control-center/service-app/native-lib/
-
-    esbuild ./dist/tuxedo-control-center/service-app/service-app/main.js \
-      --tree-shaking=true \
-      --bundle \
-      --minify \
-      --drop:debugger \
-      --define:DEBUG=false \
-      --platform=node \
-      --loader:.node=copy \
-      --asset-names=[name] \
-      --outfile=./dist/tuxedo-control-center/service-app/service-app/esbuild.js
-
-    # 4. Angular renderer (production).
-    npm run build-ng-prod
-
-    # 5. Copy runtime data files into dist (mirrors `npm run copy-files`).
-    npm run copy-files
-
-    runHook postBuild
-  '';
+  dontBuild = true;
+  dontStrip = true;
 
   installPhase = ''
     runHook preInstall
 
-    mkdir -p $out
-    cp -R ./dist/tuxedo-control-center/* $out
+    appDir=$out/share/tuxedo-control-center
 
-    # The electron app resolves some resources relative to its own location,
-    # e.g. the window icon at `data/dist-data/tuxedo-control-center_256.png`
-    # (see e-app/.../backendAPIs/browserWindowsAPI.js). The 3.0.6 `copy-files`
-    # script places the dist-data files directly under data/, and leaves only
-    # a stray `data/dist-data` file (the udev rule). Recreate data/dist-data as
-    # a proper directory holding the dist-data files so those lookups resolve.
-    rm -f $out/data/dist-data
-    mkdir -p $out/data/dist-data
-    cp -R ./src/dist-data/* $out/data/dist-data/
+    # The Electron app ships as an asar archive. Extract it so we can patch
+    # the hardcoded paths below; Electron runs the resulting directory just
+    # like it would run the archive.
+    asar extract opt/tuxedo-control-center/resources/app.asar "$appDir"
+    cp -R opt/tuxedo-control-center/resources/app.asar.unpacked/. "$appDir/"
 
-    # The service daemon (tccd) and the electron app resolve their runtime
-    # dependencies (dbus-next, node-ble, usocket, ...) from node_modules via
-    # NODE_PATH. With buildNpmPackage node_modules lives in the build
-    # directory, so we copy it into $out (a symlink would dangle).
-    cp -R ./node_modules $out/node_modules
+    # usocket's `bindings` helper resolves native modules from the nearest
+    # package.json (the app root), not from node_modules.
+    mkdir -p "$appDir/build/Release"
+    cp opt/tuxedo-control-center/resources/app.asar.unpacked/node_modules/usocket/build/Release/uwrap.node \
+       "$appDir/build/Release/uwrap.node"
 
-    mkdir -p $out/cameractrls
-    cp -R ./src/cameractrls/* $out/cameractrls/
+    # TCC hardcodes /opt/tuxedo-control-center paths for its daemon and
+    # camera helpers, and /etc/tcc for its state. Replace them with store
+    # paths so the package works on NixOS.
+    while IFS= read -r file; do
+      substituteInPlace "$file" \
+        --replace-quiet "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/service/tccd" "$out/bin/tccd" \
+        --replace-quiet "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/cameractrls.py" "$out/cameractrls/cameractrls.py" \
+        --replace-quiet "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/v4l2_kernel_names.json" "$out/cameractrls/v4l2_kernel_names.json" \
+        --replace-quiet "/etc/tcc" "/var/lib/tcc"
+    done < <(grep -rl --include='*.js' -e '/opt/tuxedo-control-center' -e '/etc/tcc' "$appDir")
 
-    # Install `tccd` (service daemon) wrapped around the nix node.
-    #
-    # We run the esbuild bundle (esbuild.js), not the raw tsc output: the
-    # bundle is self-contained and has the native TuxedoIOAPI.node copied
-    # beside it by esbuild's `--loader:.node=copy`.
-    makeWrapper ${nodejs}/bin/node $out/bin/tccd \
-                --add-flags "$out/service-app/service-app/esbuild.js" \
-                --prefix NODE_PATH : $out/service-app \
-                --prefix NODE_PATH : $out/node_modules \
-                --prefix PATH : ${runtime-dep-path}
+    if grep -rq --include='*.js' -e '/opt/tuxedo-control-center' -e '/etc/tcc' "$appDir"; then
+      echo "error: TCC still contains unpatched /opt or /etc/tcc paths" >&2
+      exit 1
+    fi
 
-    # Install `tuxedo-control-center` (GUI) wrapped around electron.
-    #
-    # `--no-tccd-version-check` is used because the app uses the electron
-    # context to determine its version, which is wrong when electron is
-    # invoked directly on a JavaScript file.
-    makeWrapper ${electron}/bin/electron $out/bin/tuxedo-control-center \
-                --add-flags "$out/e-app/e-app/main.js" \
-                --add-flags "--no-tccd-version-check" \
-                --prefix NODE_PATH : $out/node_modules
+    substituteInPlace "$appDir/dist/tuxedo-control-center/e-app/e-app/backendAPIs/initMain.js" \
+      --replace-fail ${lib.escapeShellArg singletonOld} ${lib.escapeShellArg singletonNew}
 
-    # NOTE: in 3.0.6 `npm run copy-files` places the dist-data files directly
-    # under data/ (not data/dist-data/ as in older versions), so the sources
-    # below read from $out/data/.
+    # Upstream writes this helper to /usr/libexec, which is read-only on
+    # NixOS. Keep it in TCC's state directory instead.
+    substituteInPlace "$appDir/dist/tuxedo-control-center/e-app/e-app/backendAPIs/systemInfosAPI.js" \
+      --replace-fail "const systemInfosTmpFilePath = '/usr/libexec/tuxedo-control-center/systeminfos.sh';" \
+                     "const systemInfosTmpFilePath = '/var/lib/tcc/systeminfos.sh';"
 
-    # polkit policy
-    mkdir -p $out/share/polkit-1/actions/
-    cp $out/data/com.tuxedocomputers.tccd.policy $out/share/polkit-1/actions/com.tuxedocomputers.tccd.policy
+    # Upstream hardcodes the Debian/Arch location of cryptsetup.
+    substituteInPlace "$appDir/dist/tuxedo-control-center/e-app/e-app/backendAPIs/cryptAPI.js" \
+      --replace-fail "/usr/sbin/cryptsetup" "${pkgs.cryptsetup}/bin/cryptsetup"
 
-    # dbus config
-    mkdir -p $out/etc/dbus-1/system.d/
-    cp $out/data/com.tuxedocomputers.tccd.conf $out/etc/dbus-1/system.d/com.tuxedocomputers.tccd.conf
+    # Camera helper invoked by the GUI and the udev rule.
+    mkdir -p "$out/cameractrls"
+    cp opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/cameractrls.py "$out/cameractrls/"
+    cp opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/v4l2_kernel_names.json "$out/cameractrls/"
+    substituteInPlace "$out/cameractrls/cameractrls.py" \
+      --replace-fail '#!/usr/bin/env python3' '#!${python3}/bin/python3'
+    chmod +x "$out/cameractrls/cameractrls.py"
 
-    # icon
-    mkdir -p $out/share/icons/hicolor/scalable/apps/
-    cp $out/data/tuxedo-control-center_256.svg \
-       $out/share/icons/hicolor/scalable/apps/tuxedo-control-center.svg
+    # Upstream 3.1.4 only generates the application desktop entry during
+    # deb/rpm packaging, so install our own instead of relying on the RPM's
+    # generated copy.
+    install -Dm644 ${./com.tuxedocomputers.tcc.desktop} \
+      "$out/share/applications/com.tuxedocomputers.tcc.desktop"
+    substituteInPlace "$out/share/applications/com.tuxedocomputers.tcc.desktop" \
+      --replace-fail "@out@" "$out"
+
+    # Tray autostart entry.
+    install -Dm644 etc/xdg/autostart/tuxedo-control-center-tray.desktop \
+      "$out/etc/xdg/autostart/tuxedo-control-center-tray.desktop"
+    substituteInPlace "$out/etc/xdg/autostart/tuxedo-control-center-tray.desktop" \
+      --replace-fail "Exec=/opt/tuxedo-control-center/tuxedo-control-center --tray" \
+                     "Exec=$out/bin/tuxedo-control-center --tray"
+
+    install -Dm644 usr/share/icons/hicolor/scalable/apps/tuxedo-control-center.svg \
+      "$out/share/icons/hicolor/scalable/apps/tuxedo-control-center.svg"
+    install -Dm644 usr/share/metainfo/com.tuxedocomputers.tcc-gui.metainfo.xml \
+      "$out/share/metainfo/com.tuxedocomputers.tcc-gui.metainfo.xml"
+    substituteInPlace "$out/share/metainfo/com.tuxedocomputers.tcc-gui.metainfo.xml" \
+      --replace-fail '<launchable type="desktop-id">tuxedo-control-center.desktop</launchable>' \
+                     '<launchable type="desktop-id">com.tuxedocomputers.tcc.desktop</launchable>'
+
+    # Polkit policy for the pkexec fallback used by the GUI.
+    install -Dm644 usr/share/polkit-1/actions/com.tuxedocomputers.tccd-service.policy \
+      "$out/share/polkit-1/actions/com.tuxedocomputers.tccd-service.policy"
+    substituteInPlace "$out/share/polkit-1/actions/com.tuxedocomputers.tccd-service.policy" \
+      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/service/tccd" \
+                     "$out/bin/tccd"
+
+    # D-Bus policy. NixOS' services.dbus.packages picks this up.
+    install -Dm644 usr/share/dbus-1/system.d/com.tuxedocomputers.tccd-dbus.conf \
+      "$out/etc/dbus-1/system.d/com.tuxedocomputers.tccd-dbus.conf"
+
+    # udev rule for the webcam helper. NixOS' services.udev.packages picks
+    # this up.
+    install -Dm644 usr/lib/udev/rules.d/99-webcam.rules \
+      "$out/lib/udev/rules.d/99-webcam.rules"
+    substituteInPlace "$out/lib/udev/rules.d/99-webcam.rules" \
+      --replace-fail "/usr/bin/python3" "${python3}/bin/python3" \
+      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/cameractrls.py" \
+                     "$out/cameractrls/cameractrls.py" \
+      --replace-fail "/opt/tuxedo-control-center/resources/dist/tuxedo-control-center/data/camera/v4l2_kernel_names.json" \
+                     "$out/cameractrls/v4l2_kernel_names.json" \
+      --replace-fail "/etc/tcc/webcam" "/var/lib/tcc/webcam"
+
+    # The service daemon (tccd) is a plain Node script bundled with esbuild
+    # upstream. Run it on the nix-provided Node instead of the pkg binary
+    # shipped in the RPM.
+    makeWrapper ${nodejs}/bin/node "$out/bin/tccd" \
+      --add-flags "$appDir/dist/tuxedo-control-center/service-app/service-app/esbuild.js" \
+      --prefix NODE_PATH : "$appDir/node_modules" \
+      --prefix PATH : "${runtime-dep-path}"
+
+    # The GUI runs on the nix-provided Electron. Pin Electron 45 for now;
+    # the app package.json is at the app root, so Electron detects the
+    # correct version and packaged mode without extra flags.
+    makeWrapper ${electron_45}/bin/electron "$out/bin/tuxedo-control-center" \
+      --add-flags "--class=com.tuxedocomputers.tcc" \
+      --add-flags "$appDir" \
+      --prefix NODE_PATH : "$appDir/node_modules" \
+      --prefix PATH : "${runtime-dep-path}"
 
     runHook postInstall
   '';
-
-  dontPatchELF = true;
 
   meta = with lib; {
     description = "Fan and power management GUI for Tuxedo laptops";
@@ -292,5 +228,6 @@ buildNpmPackage rec {
     license = licenses.gpl3Plus;
     maintainers = [ "onurbbr" ];
     platforms = [ "x86_64-linux" ];
+    sourceProvenance = [ sourceTypes.binaryNativeCode ];
   };
 }
